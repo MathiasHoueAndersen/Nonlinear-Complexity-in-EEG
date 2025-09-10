@@ -1,4 +1,4 @@
-%% ======================== Introduction to Calculating and plotting Non-linear Complexity in EEG ==================================
+%% ======================== An Introduction to Calculating and Plotting Non-linear Complexity from EEG Signals ==================================
 %  - Author: Mathias Houe Andersen, Denmark.
 %  - 6 complexity masures per-channel per EEG file
 %  - Pick one or more .set files via a dialog
