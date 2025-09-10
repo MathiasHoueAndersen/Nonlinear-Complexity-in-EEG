@@ -1,0 +1,450 @@
+%% ======================== Introduction to Calculating and plotting Non-linear Complexity in EEG ==================================
+%  - Author: Mathias Houe Andersen, Denmark.
+%  - 6 complexity masures per-channel per EEG file
+%  - Pick one or more .set files via a dialog
+%  - Computes HFD, SampEn, PermEnt, LZC, DFA alpha, Spectral Exponent
+%  - NaN-aware (splits into finite runs)
+%  - Excludes EXG* channels
+%  - Plots 6 topographic maps per file (+ saves PNG + MAT)
+%  - Requirements: EEGLAB on path (for topoplot, pop_loadset)
+%  ----------------------------------------------------------
+clear; clc;
+
+%% ---------- User options (edit if you like) ----------------
+% If your EEG lacks channel coords, provide BioSemi 128 .sfp here (or leave "")
+chanloc_file = '';  % e.g., '/path/to/biosemi128.sfp' or ''
+
+% Channels to exclude (by label); EXG* are excluded by default below
+extra_exclude = {};   % e.g., {'EXG9','EXG10'} or {'EOG','M1','M2'}
+
+% Speed/robustness knobs
+target_fs_entropy = 200;   % Hz for SampEn/PE/LZC/DFA/Spec (downsample if higher)
+max_N_entropy     = 3000;  % cap length after downsampling (SampEn/PE/DFA/Spec)
+max_N_lzc         = 2000;  % cap length for LZC (binarized)
+frange_spec       = [2 40];% Hz range for spectral exponent
+KmaxFD            = 10;    % Higuchi Kmax
+mSamp             = 2; rSamp = 0.2;   % SampEn parameters
+mPE               = 4; tauPE = 1;     % Permutation entropy parameters
+min_run_seconds   = 2;     % min contiguous finite segment to analyze
+
+% Plotting
+show_electrode_labels = 'off'; % 'labels' or 'off'
+save_resolution_dpi   = 220;
+
+%% ---------- EEGLAB availability -----------------------------
+if exist('topoplot','file')~=2
+    try
+        eeglab nogui; close all;
+    catch
+        error('EEGLAB not found. Add EEGLAB to your MATLAB path before running.');
+    end
+end
+
+%% ---------- Pick one or more .set files ---------------------
+[fnames, fpath] = uigetfile({'*.set','EEGLAB .set files'}, ...
+                            'Select one or more EEG .set files', ...
+                            'MultiSelect','on');
+if isequal(fnames,0)
+    disp('No files selected. Exiting.'); return;
+end
+if ischar(fnames), fnames = {fnames}; end
+
+%% ---------- Process each file -------------------------------
+for iFile = 1:numel(fnames)
+    try
+        file = fnames{iFile};
+        fprintf('\n=== Processing: %s ===\n', file);
+        EEG = pop_loadset('filename', file, 'filepath', fpath);
+        if isempty(EEG) || isempty(EEG.data)
+            warning('Empty EEG in %s. Skipping.', file); continue;
+        end
+
+        % Ensure channel locations exist (coords). Try lookup if missing.
+        if isempty(EEG.chanlocs) || all(~arrayfun(@(c) isfield(c,'X') && ~isempty(c.X), EEG.chanlocs))
+            if ~isempty(chanloc_file)
+                EEG = pop_chanedit(EEG, 'load',{chanloc_file 'filetype' 'sfp'});
+            end
+        end
+
+        % Build labels and exclusion mask
+        n_channels = size(EEG.data,1);
+        ch_labels_all = cell(1,n_channels);
+        for ch = 1:n_channels
+            if ch <= numel(EEG.chanlocs) && isfield(EEG.chanlocs(ch),'labels') && ~isempty(EEG.chanlocs(ch).labels)
+                ch_labels_all{ch} = EEG.chanlocs(ch).labels;
+            else
+                ch_labels_all{ch} = sprintf('Ch%03d', ch);
+            end
+        end
+
+        exg_like = startsWith(string(ch_labels_all), "EXG", 'IgnoreCase', true);
+        exclude_labels = unique([ch_labels_all(logical(exg_like)), extra_exclude]);
+        included_mask = true(1,n_channels);
+        for ch = 1:n_channels
+            if ismember(ch_labels_all{ch}, exclude_labels)
+                included_mask(ch) = false;
+            end
+        end
+
+        fs = EEG.srate;
+
+        % Allocate outputs (NaN for excluded channels)
+        fd     = nan(1,n_channels);
+        sampen = nan(1,n_channels);
+        perment= nan(1,n_channels);
+        lzc    = nan(1,n_channels);
+        dfaA   = nan(1,n_channels);
+        specEx = nan(1,n_channels);
+
+        % Compute per-channel
+        for ch = 1:n_channels
+            if ~included_mask(ch), continue; end
+            x = double(EEG.data(ch,:));
+            if ~any(isfinite(x)), continue; end
+
+            runs = get_non_nan_runs(x, fs, min_run_seconds);
+            if isempty(runs), continue; end
+
+            fd_runs   = nan(1,numel(runs));
+            se_runs   = nan(1,numel(runs));
+            pe_runs   = nan(1,numel(runs));
+            lzc_runs  = nan(1,numel(runs));
+            dfa_runs  = nan(1,numel(runs));
+            spex_runs = nan(1,numel(runs));
+
+            for r = 1:numel(runs)
+                xr = runs{r};
+                if numel(xr) < 3 || all(xr == xr(1)), continue; end
+
+                % HFD on raw
+                fd_runs(r) = compute_hfd(xr, KmaxFD);
+
+                % Downsample for heavier metrics
+                [xd, fsd] = downsample_for_entropy(xr, fs, target_fs_entropy, max_N_entropy);
+
+                % z-score safely
+                sdx = std(xd);
+                zx  = (xd - mean(xd)) ./ max(sdx, eps);
+
+                % SampEn / PE / DFA / SpecExp
+                se_runs(r)   = compute_sampen(zx, mSamp, rSamp);
+                pe_runs(r)   = compute_perm_entropy(zx, mPE, tauPE);
+                dfa_runs(r)  = compute_dfa_alpha(zx, fsd);
+                spex_runs(r) = compute_spectral_exponent(zx, fsd, frange_spec);
+
+                % LZC on shorter version
+                zl = shorten_for_lzc(zx, max_N_lzc);
+                lzc_runs(r) = compute_lzc(zl);
+            end
+
+            fd(ch)     = mean(fd_runs,   'omitnan');
+            sampen(ch) = mean(se_runs,   'omitnan');
+            perment(ch)= mean(pe_runs,   'omitnan');
+            lzc(ch)    = mean(lzc_runs,  'omitnan');
+            dfaA(ch)   = mean(dfa_runs,  'omitnan');
+            specEx(ch) = mean(spex_runs, 'omitnan');
+        end
+
+        % Quick summary
+        fprintf('  HFD=%.3f  SampEn=%.3f  PermEnt=%.3f  LZC=%.3f  DFAα=%.3f  SpecExp=%.3f\n',...
+            mean(fd(included_mask),'omitnan'),    mean(sampen(included_mask),'omitnan'), ...
+            mean(perment(included_mask),'omitnan'),mean(lzc(included_mask),'omitnan'), ...
+            mean(dfaA(included_mask),'omitnan'),  mean(specEx(included_mask),'omitnan'));
+
+        %% --------- Topographic plots (2x3) --------------------
+        % Prepare save dir
+        [~, base] = fileparts(file);
+        out_dir = fullfile(fpath, [base '_complexity_outputs']);
+        if ~exist(out_dir,'dir'), mkdir(out_dir); end
+
+        % Measures bundle
+        measures = { ...
+            fd,       'Higuchi FD',        'hfd'; ...
+            sampen,   'Sample Entropy',    'sampen'; ...
+            perment,  'Permutation Ent.',  'perment'; ...
+            lzc,      'Lempel–Ziv Comp.',  'lzc'; ...
+            dfaA,     'DFA \alpha',        'dfa_alpha'; ...
+            specEx,   'Spectral Exponent', 'spec_exp' ...
+        };
+
+        % Ensure chanlocs for topoplot (coordinates)
+        if isempty(EEG.chanlocs) || all(~arrayfun(@(c) isfield(c,'X') && ~isempty(c.X), EEG.chanlocs))
+            error(['No channel coordinates found. Provide "chanloc_file" (.sfp) at the top of the script, ' ...
+                   'or load data with coordinates.']);
+        end
+
+        % Build mask to NaN out excluded channels for plotting
+        Pmask = included_mask;
+
+        % Make one figure with 2x3 tiles
+        fig = figure('Color','w','Position',[100 100 1400 900]);
+        tl = tiledlayout(2,3,'Padding','compact','TileSpacing','compact');
+
+        for k = 1:size(measures,1)
+            vals = measures{k,1};
+            label = measures{k,2};
+            short = measures{k,3};
+
+            vv = vals;
+            vv(~Pmask) = NaN;
+
+            nexttile;
+            % Choose color limits: HFD fixed [1, 2]; others data-driven (5–95%).
+            if strcmp(short,'hfd')
+                clim = [1 2];
+            else
+                finite_vals = vv(isfinite(vv));
+                if isempty(finite_vals)
+                    clim = [0 1];
+                else
+                    lo = prctile(finite_vals,5);
+                    hi = prctile(finite_vals,95);
+                    if ~isfinite(lo) || ~isfinite(hi) || lo==hi
+                        lo = min(finite_vals); hi = max(finite_vals);
+                        if ~isfinite(lo) || ~isfinite(hi) || lo==hi, lo=0; hi=1; end
+                    end
+                    clim = [lo hi];
+                end
+            end
+
+            topoplot(vv, EEG.chanlocs, ...
+                     'electrodes', show_electrode_labels, ...
+                     'style','map', 'plotrad', 0.5, ...
+                     'maplimits', clim);
+            axis tight
+            title(label,'Interpreter','tex');
+
+            cb = colorbar;
+            if strcmp(short,'hfd')
+                cb.Ticks = [1 1.5 2];
+            end
+        end
+
+        title(tl, sprintf('Complexity maps — %s', base), 'FontSize', 14);
+        png_path = fullfile(out_dir, sprintf('%s_topos_6measures.png', base));
+        exportgraphics(fig, png_path, 'Resolution', save_resolution_dpi);
+        fprintf('  Saved figure: %s\n', png_path);
+        close(fig);
+
+        % Save per-file results as MAT
+        results = struct();
+        results.file                  = fullfile(fpath, file);
+        results.fs                    = fs;
+        results.channel_labels_all    = ch_labels_all;
+        results.included_mask         = included_mask;
+        results.fd                    = fd;
+        results.sampen                = sampen;
+        results.permEnt               = perment;
+        results.lzc                   = lzc;
+        results.dfaAlpha              = dfaA;
+        results.specExp               = specEx;
+
+        mat_path = fullfile(out_dir, sprintf('%s_complexity_results.mat', base));
+        save(mat_path, 'results');
+        fprintf('  Saved MAT:    %s\n', mat_path);
+
+    catch ME
+        warning('Error processing %s: %s', file, ME.message);
+    end
+end
+
+disp('All done!')
+
+%% ----------------- Helpers -----------------
+function runs = get_non_nan_runs(x, fs, min_sec)
+% Split a vector into contiguous finite-valued runs of at least min_sec.
+    if nargin < 3, min_sec = 2; end
+    x = x(:)'; ok = isfinite(x);
+    if ~any(ok), runs = {}; return; end
+    d = diff([false, ok, false]);   % rising edges = +1, falling = -1
+    starts = find(d == 1);
+    stops  = find(d == -1) - 1;
+    min_len = ceil(min_sec * fs);
+    keep = (stops - starts + 1) >= min_len;
+    starts = starts(keep);
+    stops  = stops(keep);
+    runs = cell(1, numel(starts));
+    for i = 1:numel(starts)
+        seg = x(starts(i):stops(i));
+        if isempty(seg) || all(seg == seg(1))
+            runs{i} = [];
+        else
+            runs{i} = seg;
+        end
+    end
+    runs = runs(~cellfun(@isempty, runs));
+end
+
+function [y, fs_out] = downsample_for_entropy(x, fs_in, fs_target, maxN)
+% Anti-aliased resample downwards if needed; cap length at maxN.
+    x = x(:)'; fs_out = fs_in;
+    if isfinite(fs_target) && fs_in > fs_target
+        if exist('resample','file')
+            y = resample(x, fs_target, fs_in);
+        else
+            d = max(1, round(fs_in/fs_target));
+            y = movmean(x, d); y = y(1:d:end);
+        end
+        fs_out = fs_target;
+    else
+        y = x;
+    end
+    if numel(y) > maxN
+        s = floor((numel(y)-maxN)/2)+1;
+        y = y(s:s+maxN-1);
+    end
+end
+
+function z = shorten_for_lzc(x, maxN)
+% Further cap sequence length for LZC to keep it fast.
+    x = x(:)'; n = numel(x);
+    if n <= maxN
+        z = x;
+    else
+        step = ceil(n / maxN);
+        z = x(1:step:end);
+        if numel(z) > maxN
+            z = z(1:maxN);
+        end
+    end
+end
+
+function kFD = compute_hfd(X, Kmax)
+% 1) Higuchi Fractal Dimension
+    X = X(:)'; N = numel(X);
+    if nargin<2 || isempty(Kmax), Kmax = 10; end
+    if N < 4, kFD = NaN; return; end
+    Kmax = max(2, min(Kmax, floor(N/4)));
+    L = nan(Kmax,1); x = nan(Kmax,1);
+    for k = 1:Kmax
+        Lk = nan(1,k);
+        for m = 1:k
+            idx = m:k:N; n = numel(idx);
+            if n > 1
+                Lmk = sum(abs(diff(X(idx)))) * (N - 1) / (k * (n - 1) * k);
+                Lk(m) = Lmk;
+            end
+        end
+        L(k) = mean(Lk,'omitnan'); x(k) = log(1/k);
+    end
+    y = log(L);
+    valid = isfinite(x) & isfinite(y);
+    if sum(valid) < 2
+        kFD = NaN;
+    else
+        p = polyfit(x(valid), y(valid), 1);
+        kFD = p(1);
+    end
+end
+
+function se = compute_sampen(x, m, rfrac)
+% 2) Sample Entropy (x should be roughly z-scored)
+    if nargin<2, m=2; end
+    if nargin<3, rfrac=0.2; end
+    x = x(:)'; N = numel(x);
+    if N < 5*m || ~any(isfinite(x)), se = NaN; return; end
+    r = rfrac * std(x);
+    if ~isfinite(r) || r==0, se = NaN; return; end
+    M  = N - m;      if M  <= 1, se = NaN; return; end
+    Mp = N - m - 1;  if Mp <= 1, se = NaN; return; end
+    Xm = zeros(M, m);   Xp = zeros(Mp, m+1);
+    for i=1:m,     Xm(:,i) = x(i:i+M-1);    end
+    for i=1:m+1,   Xp(:,i) = x(i:i+Mp-1);   end
+    B=0; A=0; blk=1000;
+    for i1 = 1:blk:M
+        i2 = min(M, i1+blk-1);
+        Dm = pdist2(Xm(i1:i2,:), Xm, 'chebychev');
+        Dm(1:(i2-i1+1), i1:i2) = inf;
+        B = B + nnz(Dm <= r);
+    end
+    for i1 = 1:blk:Mp
+        i2 = min(Mp, i1+blk-1);
+        Dp = pdist2(Xp(i1:i2,:), Xp, 'chebychev');
+        Dp(1:(i2-i1+1), i1:i2) = inf;
+        A = A + nnz(Dp <= r);
+    end
+    if B==0 || A==0, se = NaN; else, se = -log(A/B); end
+end
+
+function pe = compute_perm_entropy(x, m, tau)
+% 3) Permutation Entropy (x roughly z-scored)
+    if nargin<2, m=4; end
+    if nargin<3, tau=1; end
+    x = x(:)'; N = numel(x);
+    L = N - (m-1)*tau;
+    if L <= 1, pe = NaN; return; end
+    pat = zeros(L, m);
+    for i = 1:m
+        pat(:,i) = x(1+(i-1)*tau : L+(i-1)*tau);
+    end
+    [~, ord] = sort(pat, 2, 'ascend');
+    base = m.^(0:m-1);
+    codes = sum((ord-1).*base, 2);
+    p = accumarray(codes+1, 1, [m^m, 1]) / L;
+    p = p(p>0);
+    pe = -sum(p .* log(p)) / log(m^m); % normalized [0,1]
+end
+
+function c = compute_lzc(x)
+% 4) Lempel–Ziv Complexity (binary, median threshold), normalized
+    x = x(:)'; n = numel(x);
+    if n < 2 || ~any(isfinite(x)), c = NaN; return; end
+    b = x > median(x);
+    i = 1; k = 1; lzc = 1;
+    while true
+        if i+k > n, lzc = lzc + 1; break; end
+        found = false; pat = b(i:i+k-1);
+        for j = 1:(i-k)
+            if all(b(j:j+k-1) == pat), found = true; break; end
+        end
+        if found, k = k + 1; else, lzc = lzc + 1; i = i + k; if i > n, break; end; k = 1; end
+    end
+    c = lzc / (n/log2(n));
+end
+
+function alpha = compute_dfa_alpha(x, fs)
+% 5) DFA scaling exponent (~2–20 s windows)
+    x = x(:)'; N = numel(x);
+    if ~isfinite(fs) || fs<=0, alpha = NaN; return; end
+    if N < fs*3, alpha = NaN; return; end
+    y = cumsum(x - mean(x));
+    w = unique(round(logspace(log10(max(4,2*fs)), log10(min(20*fs, N/2)), 12)));
+    F = nan(size(w));
+    for i = 1:numel(w)
+        n = w(i); if n >= N, continue; end
+        nseg = floor(N/n); if nseg < 2, continue; end
+        idx = 1:(nseg*n);
+        Y = reshape(y(idx), n, nseg);
+        t = (1:n)'; RMS = nan(1,nseg);
+        for s = 1:nseg
+            p = polyfit(t, Y(:,s), 1);
+            Yd = Y(:,s) - polyval(p, t);
+            RMS(s) = sqrt(mean(Yd.^2));
+        end
+        F(i) = mean(RMS,'omitnan');
+    end
+    ok = isfinite(F) & F>0;
+    if sum(ok) < 3, alpha = NaN; return; end
+    p = polyfit(log10(w(ok)), log10(F(ok)), 1);
+    alpha = p(1);
+end
+
+function slope = compute_spectral_exponent(x, fs, frange)
+% 6) Aperiodic exponent (slope) from log-PSD vs log-f with crude peak masking
+    if nargin<3 || isempty(frange), frange = [2 40]; end
+    x = x(:)'; N = numel(x);
+    if ~isfinite(fs) || fs<=0 || N<fs, slope = NaN; return; end
+    win = min(N, max(round(2*fs), 256));
+    [Pxx, f] = pwelch(x, win, round(0.5*win), [], fs);
+    sel = f>=frange(1) & f<=frange(2);
+    f = f(sel); Pxx = Pxx(sel);
+    if numel(f) < 10, slope = NaN; return; end
+    X = log10(f); Y = log10(Pxx);
+    Ymed = movmedian(Y, 5);
+    res = Y - Ymed;
+    keep = res < median(res) + 1.5*iqr(res);
+    X = X(keep); Y = Y(keep);
+    if numel(X) < 10, slope = NaN; return; end
+    p = polyfit(X, Y, 1);
+    slope = p(1); % typically around -1 to -2
+end
